@@ -604,11 +604,11 @@ std::string ExplainAttributeIdInvalid(opcua::Client& client,
 }
 
 // Rejects transports this client cannot speak, before open62541 answers with a
-// bare BadTcpEndpointUrlInvalid that reads like a typo in the URL. See the
-// "Transport support" section of README.md for the full reasoning; the short
-// version is that open62541 1.4 ships no WebSocket transport at all, and a
-// server's WebSocket endpoint typically carries the UA-JSON mapping rather
-// than the binary protocol this client encodes.
+// bare BadTcpEndpointUrlInvalid that reads like a typo in the URL. See
+// docs/transport.md for the full reasoning; the short version is that
+// open62541 1.4 ships no WebSocket transport at all, and a server's WebSocket
+// endpoint typically carries the UA-JSON mapping rather than the binary
+// protocol this client encodes.
 void ValidateEndpointScheme(const std::string& endpoint) {
   static constexpr std::string_view kWebSocketSchemes[] = {
       "opc.wss://", "opc.ws://", "wss://", "ws://", "https://", "http://"};
