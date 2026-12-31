@@ -14,9 +14,8 @@ https://www.php-opcua.com/documentation/opcua-cli/v4.4.x), built on
 [`open62541pp`](https://github.com/open62541pp/open62541pp), the C++ wrapper
 over `open62541`.
 
-This is a **standalone repository**. It is a sibling of the `scada` tree, not a
-part of it and not a submodule — do not reach into `../scada` for build inputs,
-and do not assume anything in this repo is shared with it.
+This is a **standalone repository**: the only thing it expects outside its own
+directory is a vcpkg checkout.
 
 ## Layout
 
@@ -36,7 +35,7 @@ suite yet.
 OPC UA Part 6 rules, and that is not an oversight to tidy up. open62541 ships no
 Part 26 DataTypes, so there is nothing to call — but more importantly the point
 of the code is to be an **independent** implementation. It exists so that a
-SCADA server accepting the header proves something about the server rather than
+server accepting the header proves something about the server rather than
 about a library both ends share. Replacing it with a generated or borrowed
 encoder would destroy exactly the property it was written for.
 
@@ -49,8 +48,8 @@ Two things it must keep doing:
   and Part 6 §5.2.2.6 make a Guid four little-endian fields, so the two
   readings differ by a transposition of the leading eight bytes — and a server
   accepts either with a Good status. Part 26 v1.05.07 does not say which is
-  intended. This tool's answer matches the SCADA tree's ADR 0008; if that ever
-  changes, both move together or the two silently stop correlating.
+  intended. Changing the answer silently breaks correlation with every server
+  that was tested against this one, so do not change it without being asked.
 
 ## Build
 
@@ -96,29 +95,12 @@ These are load-bearing, and scripts depend on them:
   *everything* about the subscription itself — the confirmation line, the
   EventNotifier warning, rejected select clauses — on stderr, so stdout stays a
   clean stream of events.
-- **A bad EventId must stay visible, and it has three shapes.** A field the
-  server sent with no value renders `<null>` (JSON `null`), a zero-length
-  ByteString `<empty>`, and an all-zero one renders as its true hex. All three
-  stay distinct; never blank, normalise or pretty-print any of them away.
-
-  The third is the one that actually occurs, and the one a "simplification"
-  will drop. The real phantom event carries `EncodeEventIdByteString(0)` —
-  **eight zero bytes, a well-formed ByteString of the correct length**, not an
-  absent field. Anything screening only for null/empty passes it as a valid id.
-  That is why the ByteString rendering must stay faithful hex rather than
-  gaining a "looks empty, print nothing" shortcut: the zeros *are* the signal.
-  OPC UA Part 5 §6.4.2 makes EventId mandatory on every event, so all three are
-  defects worth surfacing.
+- **Render what the server sent, defects included.** A field without a value
+  renders `<null>` (JSON `null`), a zero-length ByteString `<empty>`, and an
+  all-zero one as its true hex. Never blank or normalise any of them.
 - **Never deduplicate events.** `events` prints what arrives, repeats included.
-  The same §6.4.2 makes EventId unique per event, so a repeat is a server
-  defect, and a client-side dedupe would bury it exactly as normalising a null
-  EventId would. This is not hypothetical: the SCADA aggregating proxy delivers
-  ~0.6 duplicated events per monitored-item creation — same EventId, same
-  Time, same Message, twice within one subscription, confined to the first four
-  notifications (Seq 1–4, never 5+, while runs reach Seq 60). Confirmed on the
-  wire, in ordinary PublishResponses with no Republish involved, so it is the
-  server emitting twice and not open62541 redelivering. Anyone seeing repeats
-  in the output is seeing the server, not a bug here.
+  OPC UA Part 5 §6.4.2 makes EventId unique per event, so a repeat is a server
+  defect and hiding it would hide the finding.
 - NodeIds are rendered in canonical form (`i=2253`, `ns=2;i=1001`) everywhere,
   never with the quotes `opcua::toString` adds. Use `FormatNodeId`.
 - `write` and `browse` exit nonzero when the server answers with a Bad status.
@@ -143,7 +125,7 @@ These are load-bearing, and scripts depend on them:
 `opc.tcp://` only. `open62541` 1.4 ships no WebSocket transport, so `opc.wss://`
 cannot be supported without writing a second client stack. Endpoints with a
 WebSocket or HTTP scheme are rejected up front with an explanatory error — see
-the "Transport support" section of `README.md` before revisiting this.
+`docs/transport.md` before revisiting this.
 
 ## Verifying a change
 
@@ -196,11 +178,9 @@ Useful checks against any live server, since they exist on every one:
 a non-notifier, so `events` on it correctly fails too).
 
 Servers disagree about the EventNotifier attribute, so the pre-flight check in
-`CheckEventNotifier` **warns and continues rather than failing**. The SCADA
-aggregating proxy answers `BadAttributeIdInvalid` for EventNotifier on `i=2253`
-and then delivers events perfectly well; hard-failing on that reading would
-block a working subscription. The authoritative answer is the server's
-CreateMonitoredItems status.
+`CheckEventNotifier` **warns and continues rather than failing**: a server may
+refuse the read and still deliver events. The authoritative answer is the
+server's CreateMonitoredItems status.
 
 macOS has **no `timeout(1)`**; do not lean on it to bound a run. `watch` and
 `events` have `--duration` and `--count` for exactly this reason.
@@ -208,14 +188,12 @@ macOS has **no `timeout(1)`**; do not lean on it to bound a run. `watch` and
 ### Telling a tool bug from a server bug
 
 When output looks wrong, the question is whether these bytes arrived or whether
-we invented them — and the answer is cheap. Against a tunnelled server the
-tunnel's local end is **plaintext OPC UA**, so a small logging TCP relay
-between `opcua-cli` and the tunnel records exactly what the server sent. No
-root, no `tcpdump`, nothing installed on the far host, and it beats a capture
-at the server: that one carries every other client's traffic to the same nodes,
-while the loopback stream is only ours. Run each invocation as its own TCP
-connection so run N pairs with capture N, then search the stream for the raw
-bytes in question (an EventId is its 8 bytes, `bytes.fromhex`).
+we invented them — and the answer is cheap. The connection is **plaintext OPC
+UA**, so a small logging TCP relay between `opcua-cli` and the server records
+exactly what the server sent. No root, no `tcpdump`, and the stream carries
+only our traffic. Run each invocation as its own TCP connection so run N pairs
+with capture N, then search the stream for the raw bytes in question (an
+EventId is its 8 bytes, `bytes.fromhex`).
 
 Two things that decide whether the answer is worth anything:
 
@@ -223,41 +201,13 @@ Two things that decide whether the answer is worth anything:
   counts against "known-good" counts *from the same capture* cancels out
   whatever else is on the link. Proving a duplicated EventId appears twice
   means nothing until singly-delivered ones are shown to appear exactly once.
-- **A control that reads impossibly is the finding, not a nuisance.** The first
-  run of this said "client-side duplication" from a comparison of `0 == 0`: a
-  `nc -z` readiness probe had opened a zero-byte connection the relay numbered
-  first, offsetting every run against its capture by one, so every search
-  missed. Events we had certainly received cannot occur zero times in the
-  stream that delivered them. Had the offset hit only the suspect group, the
-  control would have looked fine and the wrong answer would have shipped.
-
-Client-side observation stops at "the proxy's socket emitted it twice"; it
-cannot say *which* hop upstream doubled it. That needs server-side tracing, and
-against the GCP demo the tracing is **already live** — do not go building a
-capture rig before checking it:
-
-- The test target is the **GCP** demo VM (`scada-demo`, `us-west1-b`), reached
-  over an IAP tunnel. Not a local cluster. So telemetry goes to the managed
-  Google Cloud backends, not to anything self-hosted.
-- All seven tiers carry a `metrics` block with `traces.enabled = true` and
-  `sampling_ratio = 1.0`, exporting OTLP to `host.docker.internal:4317`. The
-  receiver is the Ops Agent's `otelopscol` on the VM host, forwarding to Cloud
-  Trace; spans are confirmed arriving. Container logs already go to Cloud
-  Logging via the `gcplogs` driver, which is what the `gcloud logging read`
-  queries throughout this work were reading.
-- The only gap for a which-hop question is **a span on notification emission**.
-  Cross-tier W3C `traceparent` propagation already works (gRPC `trace_id`
-  northbound, an OPC UA `RequestHeader.AdditionalHeader` entry between tiers),
-  so one span would join the existing waterfall. One change, not a project.
-
-Two traps that made this look absent when it is not, both worth avoiding next
-time: the exporter config lives in each tier's `configs/*.json`, **not** in
-container env vars, so `docker inspect | grep -i otel` finds nothing; and the
-collector is a **host-level agent**, not a container, so `docker ps | grep
-collector` finds nothing either. Check `ss -lntp | grep 4317` and the tier
-config. Details are documented on the SCADA side in `docs/ops/deployment.md`.
+- **A control that reads impossibly is the finding, not a nuisance.** Events we
+  certainly received cannot occur zero times in the stream that delivered them.
+  If they do, the measurement is wrong; a readiness probe that opened an extra
+  connection, for example, shifts every run against its capture by one.
 
 ## Docs
 
-Update `README.md` in the same change whenever a flag, a command, or an output
-convention changes. It is the only user-facing documentation.
+`README.md` is the introduction; the details are in `docs/`: `commands.md`,
+`output.md`, `span-context.md`, `transport.md`. Update them in the same change
+whenever a flag, a command or an output convention changes.
