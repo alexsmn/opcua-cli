@@ -12,7 +12,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # The vcpkg commit the release was tested with. It decides the versions of
+  # open62541, open62541pp, OpenSSL and Boost; raise it on purpose, not by
+  # running on another day.
+  VCPKG_COMMIT: d7d5eee2611cd25a114e65ac4d148738f206be81
 
 jobs:
   build:
@@ -20,23 +26,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Fixed images, not -latest: the image decides the oldest system the
+      # binary starts on.
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             artifact_name: opcua-cli-linux-x64
-            archive_ext: tar.gz
-          - os: macos-14
+            triplet: x64-linux
+          - os: macos-15
             artifact_name: opcua-cli-macos-arm64
-            archive_ext: tar.gz
+            triplet: arm64-osx
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
           path: vcpkg
 
       - name: Bootstrap vcpkg
@@ -47,50 +56,59 @@ jobs:
           cmake -S . -B build/release
           -G "Unix Makefiles"
           -DCMAKE_BUILD_TYPE=Release
+          -DOPCUA_CLI_BUILD_TESTS=ON
           -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/vcpkg/scripts/buildsystems/vcpkg.cmake"
 
       - name: Build
-        run: cmake --build build/release --config Release
+        run: cmake --build build/release --config Release --parallel 4
+
+      - name: Test
+        run: ctest --test-dir build/release --output-on-failure
 
       - name: Stage package
-        run: |
-          mkdir -p "dist/${{ matrix.artifact_name }}/bin"
-          cp build/release/opcua-cli "dist/${{ matrix.artifact_name }}/bin/"
-          cp README.md LICENSE "dist/${{ matrix.artifact_name }}/"
+        run: >
+          .github/package.sh "${{ matrix.artifact_name }}" build/release/opcua-cli
+          "build/release/vcpkg_installed/${{ matrix.triplet }}"
 
       - name: Create archive
-        run: tar -czf "${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" -C dist "${{ matrix.artifact_name }}"
+        run: tar -czf "${{ matrix.artifact_name }}.tar.gz" -C dist "${{ matrix.artifact_name }}"
 
       - name: Create checksum
-        run: shasum -a 256 "${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" > "${{ matrix.artifact_name }}.${{ matrix.archive_ext }}.sha256"
+        run: shasum -a 256 "${{ matrix.artifact_name }}.tar.gz" > "${{ matrix.artifact_name }}.tar.gz.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: |
-            ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
-            ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}.sha256
+            ${{ matrix.artifact_name }}.tar.gz
+            ${{ matrix.artifact_name }}.tar.gz.sha256
           if-no-files-found: error
 
   build-windows:
     name: Build opcua-cli-windows-x64
-    runs-on: windows-latest
+    # Has Visual Studio 2022, which the generator below names. windows-latest
+    # has moved on to a newer one.
+    runs-on: windows-2022
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
           path: vcpkg
 
       - name: Bootstrap vcpkg
         shell: pwsh
         run: ./vcpkg/bootstrap-vcpkg.bat
 
+      # Static libraries and a static C++ runtime, so that the package is one
+      # file that starts on any PC. The x64-windows triplet builds DLLs, and the
+      # v0.1.0 package left them out.
       - name: Configure
         shell: pwsh
         run: >
@@ -98,22 +116,41 @@ jobs:
           -G "Visual Studio 17 2022"
           -A x64
           -DCMAKE_TOOLCHAIN_FILE="$env:GITHUB_WORKSPACE/vcpkg/scripts/buildsystems/vcpkg.cmake"
-          -DVCPKG_TARGET_TRIPLET=x64-windows
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 
       - name: Build
         shell: pwsh
-        run: cmake --build build/release --config Release
+        run: cmake --build build/release --config Release --parallel 4
 
       - name: Stage package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "dist/opcua-cli-windows-x64/bin"
-          Copy-Item "build/release/Release/opcua-cli.exe" "dist/opcua-cli-windows-x64/bin/"
-          Copy-Item README.md, LICENSE "dist/opcua-cli-windows-x64/"
+        shell: bash
+        run: >
+          .github/package.sh opcua-cli-windows-x64 build/release/Release/opcua-cli.exe
+          build/release/vcpkg_installed/x64-windows-static
 
       - name: Create archive
         shell: pwsh
         run: Compress-Archive -Path "dist/opcua-cli-windows-x64" -DestinationPath "opcua-cli-windows-x64.zip"
+
+      # The test suite needs POSIX, so this is what Windows gets: the program
+      # from the finished archive starts, and needs no DLL that Windows itself
+      # does not have. The runner has the Visual C++ runtime installed, so
+      # starting alone would not show that it is missing elsewhere.
+      - name: Check the archive
+        shell: pwsh
+        run: |
+          Expand-Archive "opcua-cli-windows-x64.zip" -DestinationPath "check"
+          $exe = Resolve-Path "check/opcua-cli-windows-x64/bin/opcua-cli.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "opcua-cli.exe does not start" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $dlls = & $dumpbin /nologo /dependents $exe | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          if (-not $dlls) { throw "dumpbin listed no DLLs" }
+          $dlls
+          $foreign = $dlls | Where-Object { $_ -match '^(vcruntime|msvcp|concrt)' -or -not (Test-Path "$env:SystemRoot\System32\$_") }
+          if ($foreign) { throw "Not part of Windows: $foreign" }
 
       - name: Create checksum
         shell: pwsh
@@ -122,7 +159,7 @@ jobs:
           "$($hash.Hash.ToLower())  opcua-cli-windows-x64.zip" | Out-File -Encoding ascii "opcua-cli-windows-x64.zip.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: opcua-cli-windows-x64
           path: |
@@ -136,17 +173,30 @@ jobs:
       - build
       - build-windows
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # Stops a tag that does not match the version in CMakeLists.txt, or that
+      # has no release text, before anything is published.
+      - name: Check the tag
+        run: |
+          grep -qF "VERSION ${GITHUB_REF_NAME#v} " CMakeLists.txt
+          test -s "docs/releases/${GITHUB_REF_NAME}.md"
+
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
+          body_path: docs/releases/${{ github.ref_name }}.md
           generate_release_notes: true
