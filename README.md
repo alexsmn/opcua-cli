@@ -13,6 +13,11 @@ $ opcua-cli events opc.tcp://localhost:4840 --count=5
 ## Install
 
 ```sh
+# macOS (Apple silicon) or Linux x64, with Homebrew
+brew install alexsmn/tap/opcua-cli
+```
+
+```sh
 # Linux x64
 curl -LO https://github.com/alexsmn/opcua-cli/releases/latest/download/opcua-cli-linux-x64.tar.gz
 tar xzf opcua-cli-linux-x64.tar.gz
