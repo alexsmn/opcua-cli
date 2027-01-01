@@ -19,14 +19,10 @@ tar xzf opcua-cli-linux-x64.tar.gz
 ./opcua-cli-linux-x64/bin/opcua-cli --help
 ```
 
-The macOS archive (Apple silicon) is on the
-[releases page](https://github.com/alexsmn/opcua-cli/releases/latest). Every
-archive has a SHA-256 checksum beside it. On Windows, build from source for now.
-
-**`events`, `subscribe` and `dump:nodeset` are newer than release v0.1.0.** Build
-from source to use them. The v0.1.0 binary accepts `dump:nodeset`, but writes an
-empty file. This README describes the current source, and other commands have
-gained options and clearer errors since v0.1.0 too.
+The archives for macOS (Apple silicon, macOS 15 or newer) and Windows x64 are on
+the [releases page](https://github.com/alexsmn/opcua-cli/releases/latest). Every
+archive has a SHA-256 checksum beside it. The Linux binary needs Ubuntu 24.04
+or a distribution at least as new.
 
 ## What it does
 
@@ -53,8 +49,9 @@ output format in [docs/output.md](docs/output.md).
 
 - `opc.tcp://` only. WebSocket and HTTPS endpoints are refused with an
   explanation; see [docs/transport.md](docs/transport.md).
-- Unsecured endpoints only. The options for a certificate, a key and a security
-  policy are accepted but have no effect yet.
+- A secured connection needs an RSA client certificate without a
+  passphrase on its key. The deprecated policies `Basic256` and `Basic128Rsa15`
+  are not supported. See [docs/commands.md](docs/commands.md#secured-connections).
 - NodeIds are written as `i=N`, `ns=N;i=N` or `ns=N;s=TEXT`. GUID and
   ByteString identifiers are not supported.
 
@@ -84,8 +81,17 @@ cmake --preset vcpkg-windows
 cmake --build --preset vcpkg-windows
 ```
 
+To build and run the tests (Linux and macOS):
+
+```sh
+cmake -S . -B build/release -DOPCUA_CLI_BUILD_TESTS=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake --build build/release && ctest --test-dir build/release
+```
+
 Pushing a version tag makes GitHub Actions build the archives for Linux x64,
-macOS arm64 and Windows x64 and publish them as a release.
+macOS arm64 and Windows x64 and publish them as a release, with the text from
+`docs/releases/`. The version number is in `CMakeLists.txt`.
 
 ## Credits
 
