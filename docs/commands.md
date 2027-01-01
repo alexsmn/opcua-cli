@@ -119,7 +119,8 @@ opcua-cli read opc.tcp://plc.example:4840 i=2259 \
 ```
 
 - **Without `--ca` the server's certificate is not checked**, and a warning says
-  so. The file holds the server's own certificate or the CA that signed it.
+  so. The file holds the CA that signed the server's certificate, or the
+  certificate itself when it is self-signed.
   Revocation lists are not supported.
 - The server has to trust your certificate. Many put an unknown one into a
   "rejected" folder, from which an administrator moves it to the trusted ones.
@@ -134,10 +135,11 @@ opcua-cli read opc.tcp://plc.example:4840 i=2259 \
   ```
 
 - With `--username` and no certificate the password is not encrypted, and a
-  warning says so. With a certificate it always is, also with
-  `--security-mode=None`.
+  warning says so. With a certificate it always is. With
+  `--security-mode=None` the server it is encrypted for is not checked, `--ca`
+  cannot help there, and a warning says so too.
 - An option that would change nothing is an error, for example `--ca` on an
-  unsecured connection.
+  unsecured connection, and so is an empty value or an unknown option.
 
 `endpoints` shows which modes and policies a server offers. It connects without
 security, so it ignores these options.

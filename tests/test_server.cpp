@@ -106,6 +106,12 @@ TestServer::TestServer(Kind kind, const opcua::ByteString& trusted_client)
 }
 
 TestServer::~TestServer() {
+  Hang();
+}
+
+void TestServer::Hang() {
   stop_ = true;
-  thread_.join();
+  if (thread_.joinable()) {
+    thread_.join();
+  }
 }

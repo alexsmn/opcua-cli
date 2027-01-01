@@ -112,25 +112,29 @@ opcua::MessageSecurityMode ParseSecurityMode(const std::string& mode) {
   throw std::runtime_error("Unsupported security mode: " + mode);
 }
 
+constexpr std::string_view kSecurityPolicyPrefix =
+    "http://opcfoundation.org/UA/SecurityPolicy#";
+// The policies that protect a connection, by their short names.
+constexpr std::string_view kSecurityPolicies[] = {
+    "Basic256Sha256", "Aes128_Sha256_RsaOaep", "Aes256_Sha256_RsaPss"};
+
+std::string SecurityPolicyUri(std::string_view name) {
+  return ToString(kSecurityPolicyPrefix) + ToString(name);
+}
+
 // Resolves --security-policy to its URI: a short name such as Basic256Sha256,
 // or the full URI. An unknown name is an error, because passing it on would
 // only come back as "no suitable endpoint".
 std::string ResolveSecurityPolicyUri(const std::string& policy) {
-  static constexpr std::string_view kPrefix =
-      "http://opcfoundation.org/UA/SecurityPolicy#";
-  static constexpr std::string_view kNames[] = {
-      "None",
-      "Basic256Sha256",
-      "Aes128_Sha256_RsaOaep",
-      "Aes256_Sha256_RsaPss",
-  };
-  std::string known;
-  for (const auto name : kNames) {
-    const std::string uri = ToString(kPrefix) + ToString(name);
-    if (policy == name || policy == uri) {
-      return uri;
+  std::string known = "None";
+  if (policy == known || policy == SecurityPolicyUri(known)) {
+    return SecurityPolicyUri(known);
+  }
+  for (const auto name : kSecurityPolicies) {
+    if (policy == name || policy == SecurityPolicyUri(name)) {
+      return SecurityPolicyUri(name);
     }
-    known += (known.empty() ? "" : ", ") + ToString(name);
+    known += ", " + ToString(name);
   }
   throw std::runtime_error("Unsupported security policy: " + policy +
                            " (supported: " + known + ")");
@@ -151,6 +155,9 @@ SecuritySelection SelectSecurity(const SecurityOptions& options) {
   const bool has_certificate = !options.cert.empty() || !options.key.empty();
   if (options.cert.empty() != options.key.empty()) {
     throw std::runtime_error("--cert and --key must be given together");
+  }
+  if (!options.password.empty() && options.username.empty()) {
+    throw std::runtime_error("--password has no effect without --username");
   }
 
   SecuritySelection selection;
@@ -717,7 +724,7 @@ std::string ExplainAttributeIdInvalid(opcua::Client& client,
 // Rejects transports this client cannot speak, before open62541 answers with a
 // bare BadTcpEndpointUrlInvalid that reads like a typo in the URL. See
 // docs/transport.md for the full reasoning; the short version is that
-// open62541 1.4 ships no WebSocket transport at all, and a server's WebSocket
+// open62541 1.5 ships no WebSocket transport at all, and a server's WebSocket
 // endpoint typically carries the UA-JSON mapping rather than the binary
 // protocol this client encodes.
 void ValidateEndpointScheme(const std::string& endpoint) {
@@ -891,16 +898,32 @@ struct OpcuaClient::Impl {
                                  options.cert + ": " + StatusToString(status));
       }
       // A policy the certificate does not suit, for instance because its key is
-      // too short, is left out without an error. Say so here: later it would
-      // look as if the server did not offer the policy.
-      if (!selection.policy_uri.empty() &&
-          !HasSecurityPolicy(config, selection.policy_uri)) {
-        throw std::runtime_error("The certificate in " + options.cert +
-                                 " cannot be used with the security policy " +
-                                 options.policy + "; --debug-stderr shows why");
+      // not an RSA one, is left out without an error. Say so here: later it
+      // would look as if the server did not offer the policy.
+      const bool usable =
+          selection.policy_uri.empty()
+              ? std::ranges::any_of(kSecurityPolicies,
+                                    [&config](std::string_view name) {
+                                      return HasSecurityPolicy(
+                                          config, SecurityPolicyUri(name));
+                                    })
+              : HasSecurityPolicy(config, selection.policy_uri);
+      if (!usable) {
+        throw std::runtime_error(
+            "The certificate in " + options.cert + " cannot be used with " +
+            (options.policy.empty() ? "any supported security policy"
+                                    : "security policy " + options.policy) +
+            "; an RSA certificate is needed");
       }
-      if (options.ca.empty() &&
-          selection.mode != opcua::MessageSecurityMode::None) {
+      if (selection.mode == opcua::MessageSecurityMode::None) {
+        // open62541 checks the server's certificate only when it opens a
+        // secured channel, so --ca cannot help here.
+        std::fputs(
+            "warning: the password is encrypted, but for a server whose "
+            "certificate is not checked; secure the connection and pass --ca "
+            "to check it\n",
+            stderr);
+      } else if (options.ca.empty()) {
         std::fputs(
             "warning: the server's certificate is not checked; pass --ca=FILE "
             "to accept only certificates you trust\n",
@@ -1393,16 +1416,23 @@ void OpcuaClient::SubscribeEvents(
   }
   const opcua::IntegerId subscription_id = subscription.subscriptionId();
 
+  // False once this function is being left. Shared with the callback, because
+  // when the server does not answer the deletion below, the client keeps the
+  // subscription and may still call it from its destructor.
+  const auto active = std::make_shared<bool>(true);
+
   // Delete the subscription on every exit path, including the throw below: a
   // server keeps it alive for lifetimeCount publishing cycles otherwise, and a
   // diagnostic tool run in a loop should not leave a trail of them.
   struct SubscriptionGuard {
     ~SubscriptionGuard() {
+      *active = false;
       static_cast<void>(opcua::services::deleteSubscription(client, id));
     }
     opcua::Client& client;
     opcua::IntegerId id;
-  } guard{client, subscription_id};
+    std::shared_ptr<bool> active;
+  } guard{client, subscription_id, active};
 
   opcua::MonitoringParametersEx parameters;
   parameters.filter = opcua::ExtensionObject(event_filter);
@@ -1419,8 +1449,11 @@ void OpcuaClient::SubscribeEvents(
   const auto result = opcua::services::createMonitoredItemEvent(
       client, subscription_id, {node, opcua::AttributeId::EventNotifier},
       opcua::MonitoringMode::Reporting, parameters,
-      [&](opcua::IntegerId, opcua::IntegerId,
-          opcua::Span<const opcua::Variant> event_fields) {
+      [&, active](opcua::IntegerId, opcua::IntegerId,
+                  opcua::Span<const opcua::Variant> event_fields) {
+        if (!*active) {
+          return;
+        }
         // This runs inside open62541's C callback: an exception escaping here
         // would unwind through C frames, so failures are recorded and the run
         // loop below ends on them instead.
@@ -1510,17 +1543,30 @@ void OpcuaClient::SubscribeValues(
   // The client library calls the delete callbacks for every way an item can
   // disappear, our own clean-up at the end and an item the server refused to
   // create included. Only what happens while `collecting` is the server's
-  // doing. Declared before the guard: its destructor triggers the callbacks.
-  bool collecting = false;
-  bool subscription_lost = false;
+  // doing.
+  //
+  // Shared with the callbacks, never captured by reference: when the server
+  // does not answer the deletion below, the client keeps the subscription and
+  // calls them from its destructor, long after this function has returned.
+  struct State {
+    bool collecting = false;
+    bool subscription_lost = false;
+    std::vector<std::uint64_t> counts;
+    std::vector<double> last_seen_seconds;
+    std::vector<char> server_deleted;
+  };
+  const auto state = std::make_shared<State>();
+  state->counts.assign(node_ids.size(), 0);
+  state->last_seen_seconds.assign(node_ids.size(), -1.0);
+  state->server_deleted.assign(node_ids.size(), 0);
 
   // A server that drops the subscription by itself says so with a
   // StatusChangeNotification (OPC UA Part 4 §7.25.4).
   // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.25.4
   const auto subscription = opcua::services::createSubscription(
       client, opcua::SubscriptionParameters{}, true,
-      [&subscription_lost](opcua::IntegerId, opcua::StatusChangeNotification&) {
-        subscription_lost = true;
+      [state](opcua::IntegerId, opcua::StatusChangeNotification&) {
+        state->subscription_lost = true;
       },
       {});
   const opcua::StatusCode subscription_status =
@@ -1535,20 +1581,17 @@ void OpcuaClient::SubscribeValues(
   // leave the server publishing into nothing.
   struct Guard {
     ~Guard() {
-      collecting = false;
+      state->collecting = false;
       opcua::services::deleteSubscription(client, id);
     }
     opcua::Client& client;
     opcua::IntegerId id;
-    bool& collecting;
-  } guard{client, subscription_id, collecting};
+    std::shared_ptr<State> state;
+  } guard{client, subscription_id, state};
 
   using Clock = std::chrono::steady_clock;
   const auto started = Clock::now();
 
-  counts.assign(node_ids.size(), 0);
-  last_seen_seconds.assign(node_ids.size(), -1.0);
-  server_deleted.assign(node_ids.size(), 0);
   std::vector<std::uint32_t> item_ids(node_ids.size(), 0);
   std::vector<std::string> item_errors(node_ids.size());
 
@@ -1562,17 +1605,17 @@ void OpcuaClient::SubscribeValues(
         client, subscription_id,
         {ParseNodeId(node_ids[i]), opcua::AttributeId::Value},
         opcua::MonitoringMode::Reporting, parameters,
-        [&counts, &last_seen_seconds, i, started](
-            opcua::IntegerId, opcua::IntegerId, const opcua::DataValue&) {
+        [state, i, started](opcua::IntegerId, opcua::IntegerId,
+                            const opcua::DataValue&) {
           // Runs inside open62541's C callback: keep it to arithmetic, since an
           // exception here would unwind through C frames.
-          ++counts[i];
-          last_seen_seconds[i] =
+          ++state->counts[i];
+          state->last_seen_seconds[i] =
               std::chrono::duration<double>(Clock::now() - started).count();
         },
-        [&server_deleted, &collecting, i](opcua::IntegerId, opcua::IntegerId) {
-          if (collecting) {
-            server_deleted[i] = 1;
+        [state, i](opcua::IntegerId, opcua::IntegerId) {
+          if (state->collecting) {
+            state->server_deleted[i] = 1;
           }
         });
     const opcua::StatusCode item_status = result.statusCode();
@@ -1584,7 +1627,7 @@ void OpcuaClient::SubscribeValues(
   }
 
   on_ready(subscription_id, item_ids, item_errors);
-  collecting = true;
+  state->collecting = true;
 
   std::optional<Clock::time_point> deadline;
   if (duration_seconds) {
@@ -1607,13 +1650,16 @@ void OpcuaClient::SubscribeValues(
     client.runIterate(static_cast<std::uint16_t>(slice));
   }
 
-  if (subscription_lost) {
+  if (state->subscription_lost) {
     for (std::size_t i = 0; i < node_ids.size(); ++i) {
       if (item_errors[i].empty()) {
-        server_deleted[i] = 1;
+        state->server_deleted[i] = 1;
       }
     }
   }
+  counts = state->counts;
+  last_seen_seconds = state->last_seen_seconds;
+  server_deleted = state->server_deleted;
 }
 
 NodesetDump OpcuaClient::DumpNodeset(const std::string& root_node,

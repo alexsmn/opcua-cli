@@ -106,26 +106,42 @@ TEST(Cli, EventsSubscribes) {
 }
 
 // A security option that would change nothing is an error, not a silent no-op.
+// Each case names a part of its message: the plain server would refuse some of
+// them anyway, for another reason.
 TEST(Cli, SecurityOptionsWithoutEffectAreRefused) {
   const TestServer server;
-  const std::string read = "read " + server.url() + kAnswer;
-  for (const char* options : {
-           "--security-policy=Basic256Sha256",
-           "--security-policy=NoSuchPolicy",
-           "--security-policy=Basic256",
-           "--security-mode=Sign",
-           "--security-mode=Sign --security-policy=None",
-           "--security-mode=None --security-policy=Basic256Sha256",
-           "--cert=client.pem",
-           "--key=client.key",
-           "--ca=server.pem",
-           "--security-mode=None --cert=client.pem --key=client.key",
-           "--cert=/no/such/file --key=/no/such/file",
-       }) {
-    const RunResult result = RunCli(read + " " + options);
-    EXPECT_EQ(result.exit_code, 1) << options;
-    EXPECT_EQ(result.out, "") << options;
-    EXPECT_TRUE(Contains(result.err, "error: ")) << options;
+  const std::string read = "read " + server.url() + kAnswer + " ";
+  struct Case {
+    const char* options;
+    const char* message;
+  };
+  const Case cases[] = {
+      {"--security-policy=Basic256Sha256", "needs a client certificate"},
+      {"--security-policy=NoSuchPolicy", "Unsupported security policy"},
+      {"--security-policy=Basic256", "Unsupported security policy"},
+      {"--security-mode=Sign", "needs a client certificate"},
+      {"--security-mode=Sign --security-policy=None", "other than None"},
+      {"--security-mode=None --security-policy=Basic256Sha256",
+       "needs --security-mode"},
+      {"--cert=client.pem", "together"},
+      {"--key=client.key", "together"},
+      {"--ca=server.pem", "--ca has no effect"},
+      {"--security-mode=None --cert=client.pem --key=client.key",
+       "--cert and --key have no effect"},
+      {"--cert=/no/such/file --key=/no/such/file", "/no/such/file"},
+      {"--password=secret", "--password has no effect"},
+      // What a script with unset variables passes.
+      {"--security-mode=", "Empty value for --security-mode"},
+      {"--cert= --key=", "Empty value for --cert"},
+      {"--ca=", "Empty value for --ca"},
+      {"--securitymode=Sign", "Unknown option: --securitymode"},
+  };
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.options);
+    const RunResult result = RunCli(read + test_case.options);
+    EXPECT_EQ(result.exit_code, 1);
+    EXPECT_EQ(result.out, "");
+    EXPECT_TRUE(Contains(result.err, test_case.message)) << result.err;
   }
 }
 
@@ -212,6 +228,8 @@ TEST_F(SecureCliTest, PasswordIsEncryptedWithACertificate) {
                                   " -u " + kUser + " -p " + kPassword);
     EXPECT_EQ(result.exit_code, 0) << result.err;
     EXPECT_FALSE(Contains(result.err, "password is not encrypted"));
+    // Encrypted or not, the user learns that the recipient is unchecked.
+    EXPECT_TRUE(Contains(result.err, "certificate is not checked"));
   }
 }
 

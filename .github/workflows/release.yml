@@ -57,6 +57,7 @@ jobs:
           -G "Unix Makefiles"
           -DCMAKE_BUILD_TYPE=Release
           -DOPCUA_CLI_BUILD_TESTS=ON
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
           -DCMAKE_TOOLCHAIN_FILE="${GITHUB_WORKSPACE}/vcpkg/scripts/buildsystems/vcpkg.cmake"
 
       - name: Build

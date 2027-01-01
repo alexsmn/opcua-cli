@@ -57,6 +57,9 @@ class TestServer {
   TestServer(const TestServer&) = delete;
   TestServer& operator=(const TestServer&) = delete;
 
+  // Stops answering while keeping its connections, like a server that hangs.
+  void Hang();
+
   const std::string& url() const { return url_; }
   // The server's certificate in DER, empty for kPlain.
   const opcua::ByteString& certificate() const { return certificate_; }

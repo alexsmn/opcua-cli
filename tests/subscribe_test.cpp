@@ -22,8 +22,9 @@ struct Outcome {
 Outcome Subscribe(const TestServer& server,
                   const std::vector<std::string>& nodes,
                   double seconds,
-                  const std::function<void(std::uint32_t)>& while_running) {
-  OpcuaClient client{SecurityOptions{}};
+                  const std::function<void(std::uint32_t)>& while_running,
+                  const SecurityOptions& options = {}) {
+  OpcuaClient client{options};
   client.Connect(server.url());
   Outcome outcome;
   client.SubscribeValues(
@@ -92,6 +93,19 @@ TEST(Subscribe, LosingTheSubscriptionIsReported) {
                 [&](std::uint32_t id) { TakeOver(other, id); });
   EXPECT_TRUE(outcome.server_deleted[0]);
   EXPECT_FALSE(outcome.server_deleted[1]) << "it never existed";
+}
+
+// The client then calls the callbacks from its destructor, after
+// SubscribeValues has returned. A build with -fsanitize=address fails here if
+// they refer to its locals.
+TEST(Subscribe, ServerThatStopsAnsweringIsHarmless) {
+  TestServer server;
+  SecurityOptions options;
+  options.timeout_seconds = 0.5;
+  const Outcome outcome = Subscribe(
+      server, {"ns=1;s=answer"}, 0.2, [&](std::uint32_t) { server.Hang(); },
+      options);
+  EXPECT_FALSE(outcome.server_deleted[0]);
 }
 
 }  // namespace

@@ -4,6 +4,7 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -53,6 +54,32 @@ bool StartsWith(const std::string& value, const std::string& prefix) {
   return value.rfind(prefix, 0) == 0;
 }
 
+// Every long option of every command. A misspelled one is an error: ignored, a
+// mistyped --security-mode would leave the connection unprotected.
+constexpr std::string_view kKnownOptions[] = {
+    "attribute",     "ca",
+    "cert",          "count",
+    "debug",         "debug-file",
+    "debug-stderr",  "depth",
+    "dump-header",   "duration",
+    "help",          "interval",
+    "json",          "key",
+    "max-nodes",     "namespace",
+    "output",        "password",
+    "recursive",     "root",
+    "security-mode", "security-policy",
+    "select",        "span-context",
+    "timeout",       "traceparent",
+    "type",          "username",
+    "values",
+};
+
+// Options that protect the connection or log in. An empty value is an error: it
+// is what a script with an unset variable passes, and treating it as "not
+// given" would connect without the protection the script asks for.
+constexpr std::string_view kNeverEmptyOptions[] = {
+    "ca", "cert", "key", "security-mode", "security-policy", "username"};
+
 ParsedArgs Parse(int argc, char** argv) {
   ParsedArgs parsed;
   if (argc < 2) {
@@ -92,6 +119,16 @@ ParsedArgs Parse(int argc, char** argv) {
       }
     } else {
       parsed.positionals.push_back(arg);
+    }
+  }
+
+  for (const auto& [name, value] : parsed.options) {
+    if (std::ranges::find(kKnownOptions, name) == std::end(kKnownOptions)) {
+      throw std::runtime_error("Unknown option: --" + name);
+    }
+    if (value.empty() && std::ranges::find(kNeverEmptyOptions, name) !=
+                             std::end(kNeverEmptyOptions)) {
+      throw std::runtime_error("Empty value for --" + name);
     }
   }
 
