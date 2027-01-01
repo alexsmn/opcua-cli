@@ -41,7 +41,9 @@ opcua-cli watch opc.tcp://localhost:4840 "ns=2;i=41" --duration=30 --json
 Puts all the listed nodes on one subscription and counts the notifications for
 each. `watch` shows that a node can be read; `subscribe` shows that the server
 publishes it, also when it shares a subscription with others. The counts are
-printed at the end, so always pass `--duration`.
+printed at the end, so always pass `--duration`. `SERVER-DELETED` beside a node
+(`server_deleted` with `--json`) means that the server ended the subscription
+during the run, so the count stops there.
 
 ```sh
 opcua-cli subscribe opc.tcp://localhost:4840 "ns=2;i=41,ns=2;i=42" --duration=10
@@ -99,6 +101,43 @@ namespace URIs.
 --debug-file=PATH
 ```
 
-`--security-mode` (`-m`) chooses among the server's endpoints, but only `None`
-connects. `--security-policy` (`-s`), `--cert`, `--key` and `--ca` are accepted
-and have no effect yet.
+## Secured connections
+
+```
+--cert=FILE, --key=FILE     client certificate and its private key
+--ca=FILE                   certificates to trust
+--security-mode=MODE, -m    None, Sign or SignAndEncrypt
+--security-policy=NAME, -s  Basic256Sha256, Aes128_Sha256_RsaOaep or Aes256_Sha256_RsaPss
+```
+
+`--cert` and `--key` are enough: the connection is then signed and encrypted,
+with the best policy both sides support. The files may be PEM or DER.
+
+```sh
+opcua-cli read opc.tcp://plc.example:4840 i=2259 \
+  --cert=client.pem --key=client.key --ca=server.pem
+```
+
+- **Without `--ca` the server's certificate is not checked**, and a warning says
+  so. The file holds the server's own certificate or the CA that signed it.
+  Revocation lists are not supported.
+- The server has to trust your certificate. Many put an unknown one into a
+  "rejected" folder, from which an administrator moves it to the trusted ones.
+- The certificate has to name an application URI. This makes a suitable one:
+
+  ```sh
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout client.key -out client.pem \
+    -days 365 -subj "/CN=opcua-cli" \
+    -addext "subjectAltName=URI:urn:example:opcua-cli" \
+    -addext "keyUsage=digitalSignature,nonRepudiation,keyEncipherment,dataEncipherment" \
+    -addext "extendedKeyUsage=clientAuth"
+  ```
+
+- With `--username` and no certificate the password is not encrypted, and a
+  warning says so. With a certificate it always is, also with
+  `--security-mode=None`.
+- An option that would change nothing is an error, for example `--ca` on an
+  unsecured connection.
+
+`endpoints` shows which modes and policies a server offers. It connects without
+security, so it ignores these options.

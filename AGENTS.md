@@ -24,10 +24,11 @@ directory is a vcpkg checkout.
 | `src/cli.cpp` | Argument parsing, command dispatch, all human and `--json` output formatting. |
 | `src/opcua_client.{h,cpp}` | The `open62541pp` client wrapper: connect, browse, read, write, endpoints, address-space crawl. All OPC UA value rendering lives here. |
 | `src/nodeset.{h,cpp}` | UANodeSet XML reading (`generate:nodeset`) and writing (`dump:nodeset`). |
+| `src/certificates.{h,cpp}` | Reads the client certificate, its key and the trusted certificates with OpenSSL. Kept apart from open62541. |
 | `src/span_context.{h,cpp}` | Hand-rolled OPC UA Part 26 §5.6.4 `SpanContext` encoder for `read`'s trace-context flags. Deliberately dependency-free — see below. |
 
-The whole tool is one executable target; there is no library split and no test
-suite yet.
+Everything but `cli.cpp` is the static library `opcua-cli-core`, so that the
+tests in `tests/` can link it. Nothing else uses that library.
 
 ### The Part 26 encoder is meant to be hand-written
 
@@ -117,20 +118,30 @@ These are load-bearing, and scripts depend on them:
   Note also that boolean long flags must strip exactly the two leading dashes:
   an old `substr(rfind('-') + 1)` stored `--debug-stderr` as `"stderr"`, so it
   never reached `SecurityOptions` — any hyphenated flag would break the same way.
+- **An option that would change nothing is an error.** The security options were
+  once accepted and ignored, so a user who passed a policy believed the
+  connection was protected. `SelectSecurity` refuses such combinations.
+- `subscribe` reports `SERVER-DELETED` only for what the server did. open62541
+  calls the delete callbacks for our own clean-up and for a refused item too.
 - A status code that is the server's *correct* answer but reads like a tool
   failure should carry a `Hint` explaining it (see `ExplainAttributeIdInvalid`).
 
 ## Transport
 
-`opc.tcp://` only. `open62541` 1.4 ships no WebSocket transport, so `opc.wss://`
+`opc.tcp://` only. `open62541` 1.5 ships no WebSocket transport, so `opc.wss://`
 cannot be supported without writing a second client stack. Endpoints with a
 WebSocket or HTTP scheme are rejected up front with an explanatory error — see
 `docs/transport.md` before revisiting this.
 
 ## Verifying a change
 
-There are no unit tests; **verify against a real server**. A disposable one is a
-few lines against the already-installed `open62541pp`:
+Configure with `-DOPCUA_CLI_BUILD_TESTS=ON` and run `ctest --test-dir BUILD_DIR`.
+The tests start the built program against a server inside the test process, so a
+fix gets a test there. They need POSIX: on Windows the release workflow only
+checks that the packaged program starts and needs no extra DLL.
+
+For anything they do not cover, **verify against a real server**. A disposable
+one is a few lines against the already-installed `open62541pp`:
 
 ```cpp
 opcua::ServerConfig config(4855);
@@ -143,7 +154,8 @@ Compile it directly against the vcpkg tree the build already produced:
 
 ```sh
 V=build/vcpkg-make/vcpkg_installed/arm64-osx
-c++ -std=c++23 -I$V/include server.cpp -o server $V/lib/libopen62541pp.a $V/lib/libopen62541.a
+c++ -std=c++23 -I$V/include server.cpp -o server $V/lib/libopen62541pp.a $V/lib/libopen62541.a \
+  $V/lib/libssl.a $V/lib/libcrypto.a
 ```
 
 To exercise `events`, give that server something to raise — drive it with
@@ -188,8 +200,8 @@ macOS has **no `timeout(1)`**; do not lean on it to bound a run. `watch` and
 ### Telling a tool bug from a server bug
 
 When output looks wrong, the question is whether these bytes arrived or whether
-we invented them — and the answer is cheap. The connection is **plaintext OPC
-UA**, so a small logging TCP relay between `opcua-cli` and the server records
+we invented them — and the answer is cheap. Without the security options the connection is **plaintext
+OPC UA**, so a small logging TCP relay between `opcua-cli` and the server records
 exactly what the server sent. No root, no `tcpdump`, and the stream carries
 only our traffic. Run each invocation as its own TCP connection so run N pairs
 with capture N, then search the stream for the raw bytes in question (an
@@ -205,6 +217,14 @@ Two things that decide whether the answer is worth anything:
   certainly received cannot occur zero times in the stream that delivered them.
   If they do, the measurement is wrong; a readiness probe that opened an extra
   connection, for example, shifts every run against its capture by one.
+
+## Releasing
+
+The version is in `CMakeLists.txt` and nowhere else. A release needs its text in
+`docs/releases/vX.Y.Z.md`; the workflow refuses a tag without one, or one that
+does not match the version. The workflow pins vcpkg by commit, which fixes the
+version of every dependency: raise `VCPKG_COMMIT` together with the local
+checkout the change was tested with.
 
 ## Docs
 

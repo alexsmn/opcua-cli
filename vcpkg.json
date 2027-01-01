@@ -1,12 +1,25 @@
 {
   "name": "opcua-cli-cpp",
-  "version-string": "0.1.0",
   "dependencies": [
     {
       "name": "pkgconf",
       "host": true
     },
     "boost-json",
+    {
+      "name": "open62541",
+      "features": [
+        "openssl"
+      ]
+    },
     "open62541pp"
-  ]
+  ],
+  "features": {
+    "tests": {
+      "description": "Build the test suite",
+      "dependencies": [
+        "gtest"
+      ]
+    }
+  }
 }

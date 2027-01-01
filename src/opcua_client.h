@@ -15,8 +15,10 @@
 #include "span_context.h"
 
 struct SecurityOptions {
-  std::string policy = "None";
-  std::string mode = "None";
+  // Empty when the user gave none. Kept apart from "None" so that a
+  // certificate, or a policy without a mode, can imply a secured connection.
+  std::string policy;
+  std::string mode;
   std::string cert;
   std::string key;
   std::string ca;
@@ -214,9 +216,9 @@ class OpcuaClient {
           on_ready,
       std::vector<std::uint64_t>& counts,
       std::vector<double>& last_seen_seconds,
-      // Set when the SERVER deleted the monitored item out from under us. That
-      // is one concrete way a single item can stop while its peers continue,
-      // and it is otherwise invisible: deliveries simply cease.
+      // Set when the SERVER ended the item's subscription during the run; it is
+      // otherwise invisible, since deliveries simply cease. Never set by our
+      // own clean-up, nor for an item the server refused to create.
       std::vector<char>& server_deleted);
 
   // Crawls the address space breadth-first from root_node, following forward

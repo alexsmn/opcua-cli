@@ -26,7 +26,7 @@ struct ParsedArgs {
 
 void PrintUsage() {
   std::cout
-      << "opcua-cli " << "0.1.0" << "\n\n"
+      << "opcua-cli " OPCUA_CLI_VERSION "\n\n"
       << "Commands:\n"
       << "  browse ENDPOINT [NODEID|/Objects] [--recursive] [--depth=N]\n"
       << "  read ENDPOINT NODEID [--attribute=Value]\n"
@@ -99,8 +99,8 @@ ParsedArgs Parse(int argc, char** argv) {
     auto it = parsed.options.find(key);
     return it == parsed.options.end() ? fallback : it->second;
   };
-  parsed.security.policy = get("security-policy", "None");
-  parsed.security.mode = get("security-mode", "None");
+  parsed.security.policy = get("security-policy");
+  parsed.security.mode = get("security-mode");
   parsed.security.cert = get("cert");
   parsed.security.key = get("key");
   parsed.security.ca = get("ca");
@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (args.command == "--version" || args.command == "-v") {
-      std::cout << "opcua-cli 0.1.0\n";
+      std::cout << "opcua-cli " OPCUA_CLI_VERSION "\n";
       return 0;
     }
 
@@ -604,11 +604,11 @@ int main(int argc, char** argv) {
       if (args.json) {
         boost::json::array rows;
         for (std::size_t i = 0; i < nodes.size(); ++i) {
-          rows.push_back(boost::json::object{
-              {"node", nodes[i]},
-              {"count", counts[i]},
-              {"last_seen_s", last_seen[i]},
-              {"server_deleted", server_deleted[i] != 0}});
+          rows.push_back(
+              boost::json::object{{"node", nodes[i]},
+                                  {"count", counts[i]},
+                                  {"last_seen_s", last_seen[i]},
+                                  {"server_deleted", server_deleted[i] != 0}});
         }
         std::cout << boost::json::serialize(rows) << std::endl;
       } else {

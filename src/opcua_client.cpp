@@ -21,6 +21,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "certificates.h"
+
 namespace {
 
 std::string ToString(std::string_view value) {
@@ -108,6 +110,105 @@ opcua::MessageSecurityMode ParseSecurityMode(const std::string& mode) {
     return opcua::MessageSecurityMode::SignAndEncrypt;
   }
   throw std::runtime_error("Unsupported security mode: " + mode);
+}
+
+// Resolves --security-policy to its URI: a short name such as Basic256Sha256,
+// or the full URI. An unknown name is an error, because passing it on would
+// only come back as "no suitable endpoint".
+std::string ResolveSecurityPolicyUri(const std::string& policy) {
+  static constexpr std::string_view kPrefix =
+      "http://opcfoundation.org/UA/SecurityPolicy#";
+  static constexpr std::string_view kNames[] = {
+      "None",
+      "Basic256Sha256",
+      "Aes128_Sha256_RsaOaep",
+      "Aes256_Sha256_RsaPss",
+  };
+  std::string known;
+  for (const auto name : kNames) {
+    const std::string uri = ToString(kPrefix) + ToString(name);
+    if (policy == name || policy == uri) {
+      return uri;
+    }
+    known += (known.empty() ? "" : ", ") + ToString(name);
+  }
+  throw std::runtime_error("Unsupported security policy: " + policy +
+                           " (supported: " + known + ")");
+}
+
+// What the security options ask for, with the gaps filled in.
+struct SecuritySelection {
+  opcua::MessageSecurityMode mode = opcua::MessageSecurityMode::None;
+  // Empty leaves the choice to the library, which takes the endpoint the
+  // server itself rates highest (securityLevel, OPC UA Part 4 §7.14).
+  std::string policy_uri;
+};
+
+// Works out the channel security and rejects combinations in which an option
+// would change nothing. They used to be accepted in silence, so a user who
+// passed a policy believed the connection was protected when it was not.
+SecuritySelection SelectSecurity(const SecurityOptions& options) {
+  const bool has_certificate = !options.cert.empty() || !options.key.empty();
+  if (options.cert.empty() != options.key.empty()) {
+    throw std::runtime_error("--cert and --key must be given together");
+  }
+
+  SecuritySelection selection;
+  if (!options.policy.empty()) {
+    selection.policy_uri = ResolveSecurityPolicyUri(options.policy);
+  }
+  const bool policy_is_none =
+      selection.policy_uri == ResolveSecurityPolicyUri("None");
+
+  if (!options.mode.empty()) {
+    selection.mode = ParseSecurityMode(options.mode);
+  } else if (policy_is_none) {
+    selection.mode = opcua::MessageSecurityMode::None;
+  } else if (!options.policy.empty() || has_certificate) {
+    selection.mode = opcua::MessageSecurityMode::SignAndEncrypt;
+  }
+
+  if (selection.mode == opcua::MessageSecurityMode::None) {
+    if (!options.policy.empty() && !policy_is_none) {
+      throw std::runtime_error("--security-policy=" + options.policy +
+                               " needs --security-mode=Sign or SignAndEncrypt");
+    }
+    if (!options.ca.empty()) {
+      throw std::runtime_error(
+          "--ca has no effect on an unsecured connection; add "
+          "--security-mode=SignAndEncrypt with --cert and --key");
+    }
+    // With a user name the certificate still does something: it lets the client
+    // encrypt the password (OPC UA Part 4 §7.40.2).
+    if (has_certificate && options.username.empty()) {
+      throw std::runtime_error(
+          "--cert and --key have no effect on an unsecured connection without "
+          "--username");
+    }
+    return selection;
+  }
+
+  if (policy_is_none) {
+    throw std::runtime_error("--security-mode=" + options.mode +
+                             " needs a --security-policy other than None");
+  }
+  if (!has_certificate) {
+    throw std::runtime_error(
+        "A secured connection needs a client certificate: pass --cert and "
+        "--key");
+  }
+  return selection;
+}
+
+bool HasSecurityPolicy(const UA_ClientConfig& config, const std::string& uri) {
+  for (std::size_t i = 0; i < config.securityPoliciesSize; ++i) {
+    const UA_String& known = config.securityPolicies[i].policyUri;
+    if (uri == std::string_view(reinterpret_cast<const char*>(known.data),
+                                known.length)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 opcua::NodeId ParseNodeId(const std::string& text) {
@@ -547,8 +648,14 @@ const char* LogLevelName(opcua::LogLevel level) {
 // asks for full logging on stdout; without --debug only warnings and worse
 // are shown, on stderr. `file` outlives the returned function (owned by
 // OpcuaClient::Impl).
+//
+// `hide_warnings` is read for every message. It is set while the client loads
+// its certificate: open62541 then tries the certificate with every security
+// policy it knows and warns about each that wants another kind of key, eight
+// lines for an ordinary RSA certificate. Full logging still shows them.
 opcua::LogFunction MakeLogFunction(const SecurityOptions& options,
-                                   std::FILE* file) {
+                                   std::FILE* file,
+                                   const bool& hide_warnings) {
   std::FILE* destination = file != nullptr        ? file
                            : options.debug_stderr ? stderr
                            : options.debug        ? stdout
@@ -563,10 +670,14 @@ opcua::LogFunction MakeLogFunction(const SecurityOptions& options,
       options.debug || options.debug_stderr || !options.debug_file.empty();
   const opcua::LogLevel min_level =
       full_logging ? opcua::LogLevel::Debug : opcua::LogLevel::Warning;
-  return [destination, min_level](opcua::LogLevel level,
-                                  opcua::LogCategory /*category*/,
-                                  std::string_view message) {
+  return [destination, min_level, &hide_warnings](
+             opcua::LogLevel level, opcua::LogCategory /*category*/,
+             std::string_view message) {
     if (level < min_level) {
+      return;
+    }
+    if (hide_warnings && min_level == opcua::LogLevel::Warning &&
+        level == opcua::LogLevel::Warning) {
       return;
     }
     std::fprintf(destination, "[%s] %.*s\n", LogLevelName(level),
@@ -723,7 +834,8 @@ struct OpcuaClient::Impl {
       }
     }
     opcua::ClientConfig config;
-    config.setLogger(MakeLogFunction(options, log_file.get()));
+    config.setLogger(
+        MakeLogFunction(options, log_file.get(), loading_certificate));
     config.setTimeout(static_cast<uint32_t>(options.timeout_seconds * 1000.0));
     // One publish request in flight instead of open62541's default ten. On
     // teardown the session is closed with deleteSubscriptions set, so every
@@ -734,12 +846,82 @@ struct OpcuaClient::Impl {
     // publish request is available and can answer a whole burst in one
     // response, so the only cost is a round trip of latency per publish cycle.
     config->outStandingPublishRequests = 1;
-    config.setSecurityMode(ParseSecurityMode(options.mode));
     if (!options.username.empty()) {
       config.setUserIdentityToken(
           opcua::UserNameIdentityToken(options.username, options.password));
     }
     client = std::make_unique<opcua::Client>(std::move(config));
+  }
+
+  // Applies the security options to the client's configuration. Called by
+  // Connect rather than the constructor because `endpoints` uses the client
+  // without a session, and GetEndpoints needs no security (OPC UA Part 4
+  // §5.5.4).
+  void ApplySecurity() {
+    const SecuritySelection selection = SelectSecurity(options);
+    UA_ClientConfig& config = *client->config().handle();
+    if (!options.cert.empty()) {
+      const ClientCertificate certificate =
+          LoadClientCertificate(options.cert, options.key);
+      std::vector<opcua::ByteString> trusted;
+      if (!options.ca.empty()) {
+        for (const std::string& der : LoadTrustList(options.ca)) {
+          trusted.emplace_back(std::string_view(der));
+        }
+      }
+      if (!certificate.application_uri.empty()) {
+        UA_String_clear(&config.clientDescription.applicationUri);
+        config.clientDescription.applicationUri =
+            UA_String_fromChars(certificate.application_uri.c_str());
+      }
+      const opcua::ByteString der{
+          std::string_view(certificate.certificate_der)};
+      const opcua::ByteString key{std::string_view(certificate.private_key)};
+      // The C function rather than the ClientConfig constructor that wraps it:
+      // that one starts from a fresh configuration, and its log lines go to
+      // stdout before our logger can be installed.
+      loading_certificate = true;
+      const opcua::StatusCode status(UA_ClientConfig_setDefaultEncryption(
+          &config, *der.handle(), *key.handle(),
+          trusted.empty() ? nullptr : trusted.front().handle(), trusted.size(),
+          nullptr, 0));
+      loading_certificate = false;
+      if (status.isBad()) {
+        throw std::runtime_error("Cannot use the certificate in " +
+                                 options.cert + ": " + StatusToString(status));
+      }
+      // A policy the certificate does not suit, for instance because its key is
+      // too short, is left out without an error. Say so here: later it would
+      // look as if the server did not offer the policy.
+      if (!selection.policy_uri.empty() &&
+          !HasSecurityPolicy(config, selection.policy_uri)) {
+        throw std::runtime_error("The certificate in " + options.cert +
+                                 " cannot be used with the security policy " +
+                                 options.policy + "; --debug-stderr shows why");
+      }
+      if (options.ca.empty() &&
+          selection.mode != opcua::MessageSecurityMode::None) {
+        std::fputs(
+            "warning: the server's certificate is not checked; pass --ca=FILE "
+            "to accept only certificates you trust\n",
+            stderr);
+      }
+    } else if (!options.username.empty()) {
+      // Without a certificate there is no way to encrypt the password, and
+      // open62541 then refuses to send it unless told otherwise. The user asked
+      // for this login, so it goes ahead, but not in silence.
+      config.allowNonePolicyPassword = true;
+      std::fputs(
+          "warning: the password is not encrypted; pass --cert and --key to "
+          "encrypt it\n",
+          stderr);
+    }
+    client->config().setSecurityMode(selection.mode);
+    UA_String_clear(&config.securityPolicyUri);
+    if (!selection.policy_uri.empty()) {
+      config.securityPolicyUri =
+          UA_String_fromChars(selection.policy_uri.c_str());
+    }
   }
 
   struct FileCloser {
@@ -750,6 +932,8 @@ struct OpcuaClient::Impl {
   // Declared before `client` so the log destination outlives the client's
   // logger on destruction.
   std::unique_ptr<std::FILE, FileCloser> log_file;
+  // Read by the client's logger, so it has to outlive the client too.
+  bool loading_certificate = false;
   std::unique_ptr<opcua::Client> client;
 };
 
@@ -759,10 +943,20 @@ OpcuaClient::~OpcuaClient() = default;
 
 void OpcuaClient::Connect(const std::string& endpoint) {
   ValidateEndpointScheme(endpoint);
+  impl_->ApplySecurity();
   try {
     impl_->client->connect(endpoint);
   } catch (const opcua::BadStatus& error) {
-    throw std::runtime_error("Connect failed: " + StatusToString(error.code()));
+    std::string message = "Connect failed: " + StatusToString(error.code());
+    if (error.code() == UA_STATUSCODE_BADIDENTITYTOKENREJECTED) {
+      // open62541 also uses this status when it finds no matching endpoint, in
+      // which case nobody rejected an identity.
+      message +=
+          "\n  Hint: either the server refused the login, or it offers no "
+          "endpoint with the requested security mode, policy and login type. "
+          "`opcua-cli endpoints` lists what it offers.";
+    }
+    throw std::runtime_error(message);
   }
 }
 
@@ -1313,8 +1507,22 @@ void OpcuaClient::SubscribeValues(
     std::vector<char>& server_deleted) {
   opcua::Client& client = *impl_->client;
 
+  // The client library calls the delete callbacks for every way an item can
+  // disappear, our own clean-up at the end and an item the server refused to
+  // create included. Only what happens while `collecting` is the server's
+  // doing. Declared before the guard: its destructor triggers the callbacks.
+  bool collecting = false;
+  bool subscription_lost = false;
+
+  // A server that drops the subscription by itself says so with a
+  // StatusChangeNotification (OPC UA Part 4 §7.25.4).
+  // https://reference.opcfoundation.org/Core/Part4/v105/docs/7.25.4
   const auto subscription = opcua::services::createSubscription(
-      client, opcua::SubscriptionParameters{}, true, {}, {});
+      client, opcua::SubscriptionParameters{}, true,
+      [&subscription_lost](opcua::IntegerId, opcua::StatusChangeNotification&) {
+        subscription_lost = true;
+      },
+      {});
   const opcua::StatusCode subscription_status =
       subscription.responseHeader().serviceResult();
   if (subscription_status.isBad()) {
@@ -1326,10 +1534,14 @@ void OpcuaClient::SubscribeValues(
   // Delete the subscription on every exit path, so an interrupted run does not
   // leave the server publishing into nothing.
   struct Guard {
+    ~Guard() {
+      collecting = false;
+      opcua::services::deleteSubscription(client, id);
+    }
     opcua::Client& client;
     opcua::IntegerId id;
-    ~Guard() { opcua::services::deleteSubscription(client, id); }
-  } guard{client, subscription_id};
+    bool& collecting;
+  } guard{client, subscription_id, collecting};
 
   using Clock = std::chrono::steady_clock;
   const auto started = Clock::now();
@@ -1358,8 +1570,10 @@ void OpcuaClient::SubscribeValues(
           last_seen_seconds[i] =
               std::chrono::duration<double>(Clock::now() - started).count();
         },
-        [&server_deleted, i](opcua::IntegerId, opcua::IntegerId) {
-          server_deleted[i] = 1;
+        [&server_deleted, &collecting, i](opcua::IntegerId, opcua::IntegerId) {
+          if (collecting) {
+            server_deleted[i] = 1;
+          }
         });
     const opcua::StatusCode item_status = result.statusCode();
     if (item_status.isBad()) {
@@ -1370,6 +1584,7 @@ void OpcuaClient::SubscribeValues(
   }
 
   on_ready(subscription_id, item_ids, item_errors);
+  collecting = true;
 
   std::optional<Clock::time_point> deadline;
   if (duration_seconds) {
@@ -1390,6 +1605,14 @@ void OpcuaClient::SubscribeValues(
       slice = std::min(remaining, kSliceMs);
     }
     client.runIterate(static_cast<std::uint16_t>(slice));
+  }
+
+  if (subscription_lost) {
+    for (std::size_t i = 0; i < node_ids.size(); ++i) {
+      if (item_errors[i].empty()) {
+        server_deleted[i] = 1;
+      }
+    }
   }
 }
 
@@ -1432,6 +1655,12 @@ NodesetDump OpcuaClient::DumpNodeset(const std::string& root_node,
 
     const auto attributes = ReadNodeAttributes(client, id, include_values);
     if (attributes.size() < kValueSlot || !attributes[0].hasValue()) {
+      if (id == root) {
+        // Nothing can be reached without the root, and an empty file would
+        // pass for a server without nodes.
+        throw std::runtime_error("Cannot read the root node " + root_node +
+                                 ": " + StatusToString(refs.code()));
+      }
       // Could not read even the NodeClass: skip (e.g. a dangling reference
       // target that is not a real node).
       continue;
